@@ -1,119 +1,136 @@
 import http
-import co
 import fmt
 import process
 import time
 import syscall
 import fs
-import io
-import strings
 import os
-import path
 import json
+import strings
 
-var seed = time.unix() as u64
+// The Nax playground HTTP server, hardened for a shared host.
+// One request writes main.n or main.x (selected via ?mode=n|x, default n), builds it with build-program,
+// and executes the binary once inside a throwaway sandbox container via run-sandbox.
 
-var nature_path = '/usr/local/nature/bin/nature'
+const build_path = '/usr/local/bin/build-program'
+const sandbox_path = '/usr/local/bin/run-sandbox'
+const work_dir = '/srv/playground/work'
 
-fn random_u32(rawptr<u64> state):u32 {
-    *state ^= *state >> 12
-    *state ^= *state << 25
-    *state ^= *state >> 27
-    return ((*state * 0x2545F4914F6CDD1D) >> 32) as u32
+errdef UNSUPPORTED_MODE 'unsupported mode'
+
+var counter = 0 as u64
+
+// names the work directory of a request: the clock plus a counter, so two requests never share one
+fn next_id():u64 {
+    counter += 1
+    return time.now().ns_timestamp() as u64 + counter
 }
 
-fn create_tempdir():string! {
-    // rand u32
-    var suffix = random_u32(&seed)
-    // println('suffix:', suffix)
-    var tmpdir_path = fmt.sprintf('/tmp/playgrounds-%d', suffix)
-    syscall.mkdir(tmpdir_path, 0755)
-
-    return tmpdir_path
+// status is the http status of the reply, text goes into `data` (status 200) or `error` (anything else)
+type outcome_t = struct{
+    int status
+    string text
 }
 
+// resolves run mode from query string (e.g. "mode=x"); absent defaults to "n", anything other than "n"/"x" errors
+fn resolve_mode(string query):string! {
+    if query == '' {
+        return 'n'
+    }
 
-fn playgrounds_run(string code):string! {
-    // create temp dir
-    var tmpdir_path = create_tempdir()
+    var parts = query.split('&')
+    for part in parts {
+        if part == 'mode=x' {
+            return 'x'
+        }
+        if part == 'mode=n' {
+            return 'n'
+        }
+        if part.starts_with('mode=') {
+            throw UNSUPPORTED_MODE
+        }
+    }
 
-    // write code to temp file main.n
-    var source_path = fmt.sprintf('%s/main.n', tmpdir_path)
-    var f = fs.open(source_path, syscall.O_WRONLY | syscall.O_CREAT, 0755)
+    return 'n'
+}
+
+fn write_source(string source_path, string code):void! {
+    var f = fs.open(source_path, syscall.O_WRONLY | syscall.O_CREAT, 0644)
+    defer f.close()
     f.write(code as [u8])
+}
 
-    var exec_path = fmt.sprintf('%s/main', tmpdir_path)
+fn build_and_run(string dir, string mode, string code, ref<outcome_t> outcome):void! {
+    syscall.mkdir(dir, 0755)
 
-    println('build exec_path: ', exec_path)
+    var source_path = fmt.sprintf('%s/main.%s', dir, mode)
+    var exec_path = fmt.sprintf('%s/main', dir)
 
-    // process run 'nature build -o main main.n'
-    var state = process.run(nature_path, ['build','--target', 'linux_amd64','-o', exec_path, source_path]) catch e {
-        throw errorf('nature build failed: %s', nature_path, source_path, e.msg())
+    write_source(source_path, code)
+
+    var built = process.run(build_path, [dir, mode])
+    if built.exit_code == 137 {
+        outcome.text = 'build timed out'
+        return
+    }
+    if built.exit_code != 0 {
+        // a build error is a normal answer: the compiler's message
+        outcome.text = built.stderr
+        if outcome.text == '' {
+            outcome.text = 'build failed'
+        }
+        return
     }
 
-    f.close()
-    if state.exit_code != 0 {
-        return fmt.sprintf(state.stderr)
+    var ran = process.run(sandbox_path, [exec_path])
+    if ran.exit_code != 0 {
+        outcome.status = 500
+        outcome.text = fmt.sprintf('exit code: %d', ran.exit_code)
+        return
     }
-    println('build success')
+    outcome.text = ran.stdout
+}
 
-    // process run exec file main get output
-    // docker run --rm -v /root/main:/app/main:ro alpine:latest /app/main
-    var mount_arg = fmt.sprintf('%s:/app/main:ro', exec_path)
+fn playgrounds_run(string mode, string code):ref<outcome_t> {
+    var dir = fmt.sprintf('%s/playgrounds-%d', work_dir, next_id())
+    var outcome = new outcome_t(status = 200, text = '')
 
-    var timeout_duration = "10" // s
-    var cmd = process.command('timeout', [timeout_duration, 'docker', 'run', '--rm', '-v', mount_arg, 'alpine:3.18', '/app/main']) catch e {
-        println('catch error', e.msg())
-        throw errorf('docker command create failed: %s', e.msg())
-    }
-
-    var output_buf = new io.buffer()
-
-    cmd.stdout = output_buf
-    cmd.stderr = output_buf
-    var p = cmd.spawn()
-    p.wait() catch e {
-        println('cmd.spawn catch error', e.msg())
-        throw errorf('exec failed: %s', e.msg())
+    build_and_run(dir, mode, code, outcome) catch e {
+        outcome.status = 500
+        outcome.text = e.msg()
     }
 
-    println('docker exec success')
-
-    os.rmdir(tmpdir_path, true)
-    println('exit code: ', p.exit_code)
-
-    if p.exit_code != 0 {
-        throw errorf('exit code: %d', p.exit_code)
-    }
-
-    var output = output_buf.read_all() as string
-    return output
+    os.rmdir(dir, true) catch err {}
+    return outcome
 }
 
 fn main():void! {
     var app = http.server()
 
-    app.get('/hello', fn(http.request_t req, ptr<http.response_t> res):void! {
+    app.get('/hello', fn(http.request_t req, ref<http.response_t> res):void! {
         res.send('hello world')
     })
 
-    app.post('/api/playgrounds/run', fn(http.request_t req, ptr<http.response_t> res):void! {
-        var body = req.body
-
+    app.post('/api/playgrounds/run', fn(http.request_t req, ref<http.response_t> res):void! {
         res.headers['Content-Type'] = 'application/json'
         res.headers['Access-Control-Allow-Origin'] = '*'
 
-        var result = playgrounds_run(body) catch e {
-            println('catch error', e.msg())
-            res.status = 500 // 500 Internal Server Error
-            res.send(fmt.sprintf('{"error": "%s"}', e.msg()))
+        var mode = resolve_mode(req.query) catch e {
+            res.status = 400
+            res.send(json.serialize({'error': e.msg()}))
             return
         }
 
-        // result = 'hello world\n';
-        println('read body', body, 'result', result)
+        var outcome = playgrounds_run(mode, req.body)
+        println('run finished, mode', mode, 'status', outcome.status)
 
-        res.send(json.serialize({'data': result}))
+        if outcome.status != 200 {
+            res.status = outcome.status
+            res.send(json.serialize({'error': outcome.text}))
+            return
+        }
+
+        res.send(json.serialize({'data': outcome.text}))
     })
 
     println('server started: 8888')

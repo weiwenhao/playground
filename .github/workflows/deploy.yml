@@ -1,0 +1,197 @@
+name: Build, Test, and Deploy Playground
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      nax_tag:
+        description: "Optional compiler release tag override (default: nax-version.env)"
+        required: false
+        type: string
+      nax_asset:
+        description: "Optional release tarball filename override"
+        required: false
+        type: string
+      nax_sha256:
+        description: "Optional release tarball SHA256 override"
+        required: false
+        type: string
+      skip_deploy:
+        description: "Build and test only without deploying to production"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: playground-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/playground
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve compiler version and image tags
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.nax_tag }}
+          INPUT_ASSET: ${{ inputs.nax_asset }}
+          INPUT_SHA256: ${{ inputs.nax_sha256 }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source ./nax-version.env
+          NAX_TAG="${INPUT_TAG:-$NAX_TAG}"
+          NAX_ASSET="${INPUT_ASSET:-$NAX_ASSET}"
+          NAX_SHA256="${INPUT_SHA256:-$NAX_SHA256}"
+          IMAGE_REPO="$(printf '%s/%s' "$REGISTRY" "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          {
+            echo "nax_tag=${NAX_TAG}"
+            echo "nax_asset=${NAX_ASSET}"
+            echo "nax_sha256=${NAX_SHA256}"
+            echo "image_repo=${IMAGE_REPO}"
+            echo "image_ref=${IMAGE_REPO}:sha-${SHORT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: |
+            ${{ steps.meta.outputs.image_ref }}
+            ${{ steps.meta.outputs.image_repo }}:latest
+          build-args: |
+            NAX_TAG=${{ steps.meta.outputs.nax_tag }}
+            NAX_ASSET=${{ steps.meta.outputs.nax_asset }}
+            NAX_SHA256=${{ steps.meta.outputs.nax_sha256 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run end-to-end smoke tests (.n and .x)
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /srv/playground/work
+          sudo chown 10001:10001 /srv/playground/work
+          sudo chmod 0755 /srv/playground/work
+          docker pull -q alpine:3.18 >/dev/null
+          docker_gid="$(getent group docker | cut -d: -f3)"
+
+          cleanup() {
+            docker rm -f nax-playground-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name nax-playground-ci \
+            -p 127.0.0.1:8888:8888 \
+            --user 10001:10001 --group-add "$docker_gid" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /srv/playground/work:/srv/playground/work \
+            --read-only --tmpfs /tmp:rw,size=64m \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --memory 512m --memory-swap 512m --cpus 1.5 --pids-limit 256 \
+            "${{ steps.meta.outputs.image_ref }}"
+
+          bash scripts/smoke-test.sh http://127.0.0.1:8888
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image to GHCR
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker push "${{ steps.meta.outputs.image_ref }}"
+          docker push "${{ steps.meta.outputs.image_repo }}:latest"
+
+  deploy:
+    needs: build-and-test
+    if: github.event_name != 'pull_request' && inputs.skip_deploy != true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "${DEPLOY_HOST_KEY:-}" ]; then
+            printf '[%s]:%s %s\n' "$DEPLOY_HOST" "$DEPLOY_PORT" "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$DEPLOY_PORT" "$DEPLOY_HOST" > ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Sync deployment files and roll out on server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          IMAGE_REF: ${{ needs.build-and-test.outputs.image_ref }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -p ${DEPLOY_PORT} -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+          REMOTE="${DEPLOY_USER}@${DEPLOY_HOST}"
+
+          ssh $SSH_OPTS "$REMOTE" "mkdir -p /opt/nax-playground/nginx"
+          scp -i ~/.ssh/deploy_key -P "$DEPLOY_PORT" -o StrictHostKeyChecking=yes \
+            deploy.sh nax-version.env "${REMOTE}:/opt/nax-playground/"
+          scp -i ~/.ssh/deploy_key -P "$DEPLOY_PORT" -o StrictHostKeyChecking=yes \
+            nginx/00-nax-playground-zones.conf nginx/nax-playground.locations nginx/apply-nginx.sh \
+            "${REMOTE}:/opt/nax-playground/nginx/"
+
+          # Authenticate to GHCR via stdin (works even when the GHCR package is private), then deploy with auto-rollback
+          printf '%s' "$GHCR_TOKEN" | ssh $SSH_OPTS "$REMOTE" \
+            "set -eu; \
+             docker login ghcr.io -u '${GHCR_USERNAME}' --password-stdin >/dev/null; \
+             trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT; \
+             chmod +x /opt/nax-playground/deploy.sh /opt/nax-playground/nginx/apply-nginx.sh; \
+             IMAGE='${IMAGE_REF}' /opt/nax-playground/deploy.sh"
+
+      - name: Verify public endpoint
+        if: ${{ vars.PUBLIC_PLAYGROUND_URL != '' }}
+        env:
+          PUBLIC_URL: ${{ vars.PUBLIC_PLAYGROUND_URL }}
+        run: |
+          set -euo pipefail
+          HEALTH_PATH=/api/playgrounds/health bash scripts/smoke-test.sh "$PUBLIC_URL"

@@ -1,0 +1,60 @@
+# Included by the 8080 server of conf.d/dudu-demo.conf. Only the playground API is public, nothing else of the container.
+location = /api/playgrounds/run {
+    if ($request_method = OPTIONS) {
+        add_header Access-Control-Allow-Origin "*" always;
+        add_header Access-Control-Allow-Methods "POST, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Content-Type" always;
+        add_header Access-Control-Max-Age 86400 always;
+        return 204;
+    }
+    if ($request_method != POST) {
+        return 405;
+    }
+
+    limit_req zone=nax_pg_all burst=6 nodelay;
+    limit_conn nax_pg_conn 2;
+    limit_req_status 429;
+    limit_conn_status 429;
+    client_max_body_size 64k;
+
+    proxy_pass http://127.0.0.1:8888/api/playgrounds/run;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_connect_timeout 3s;
+    proxy_send_timeout 10s;
+    proxy_read_timeout 60s;
+
+    # the server sets its own CORS header, keep exactly one
+    proxy_hide_header Access-Control-Allow-Origin;
+    add_header Access-Control-Allow-Origin "*" always;
+
+    error_page 413 = @nax_pg_big;
+    error_page 429 = @nax_pg_busy;
+    error_page 502 503 504 = @nax_pg_down;
+}
+
+location = /api/playgrounds/health {
+    proxy_pass http://127.0.0.1:8888/hello;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 5s;
+    add_header Access-Control-Allow-Origin "*" always;
+}
+
+location @nax_pg_big {
+    default_type application/json;
+    add_header Access-Control-Allow-Origin "*" always;
+    return 413 '{"error":"the program is too long"}';
+}
+location @nax_pg_busy {
+    default_type application/json;
+    add_header Access-Control-Allow-Origin "*" always;
+    return 429 '{"error":"the playground is busy, try again in a moment"}';
+}
+location @nax_pg_down {
+    default_type application/json;
+    add_header Access-Control-Allow-Origin "*" always;
+    return 502 '{"error":"the playground is not answering"}';
+}
