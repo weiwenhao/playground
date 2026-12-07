@@ -2,9 +2,9 @@
 # The docker client must speak API 1.44+ (docker 29 refuses older ones), hence alpine:3.21.
 FROM alpine:3.21 AS build
 
-ARG NAX_TAG=weekly.2026.47
-ARG NAX_ASSET=nature-weekly.2026.47-linux-amd64.tar.gz
-ARG NAX_SHA256=d56fad911b737b3dc3759fe2fc3352538e0d03660000908b745b1b6a04b2540f
+ARG NAX_TAG=weekly.2026.50
+ARG NAX_ASSET=nax-weekly.2026.50-linux-amd64.tar.gz
+ARG NAX_SHA256=7b86bece43b7c180f7c98b640f4e14fa902cf42a68109392269d0b421ad76167
 
 RUN apk add --no-cache curl \
  && mkdir -p /opt/compiler \
