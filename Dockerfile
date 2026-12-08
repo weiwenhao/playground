@@ -4,7 +4,7 @@ FROM alpine:3.21 AS build
 
 ARG NAX_TAG=weekly.2026.50
 ARG NAX_ASSET=nax-weekly.2026.50-linux-amd64.tar.gz
-ARG NAX_SHA256=7b86bece43b7c180f7c98b640f4e14fa902cf42a68109392269d0b421ad76167
+ARG NAX_SHA256=5709248cf26f6c91f82298bdaa90c7597e8d38e5b9a7f01197580c61ea105561
 
 RUN apk add --no-cache curl \
  && mkdir -p /opt/compiler \
